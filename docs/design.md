@@ -77,7 +77,7 @@ it is made from the phrase, so every member has it.
 
 ## wire format
 
-alpn `irohix/1`, numbers big endian.
+alpn `irohix/2`, numbers big endian.
 
 | stream | sent | answer |
 |---|---|---|

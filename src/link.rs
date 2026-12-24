@@ -43,7 +43,7 @@ use crate::{
     unpack::Unpacker,
 };
 
-pub const ALPN: &[u8] = b"irohix/1";
+pub const ALPN: &[u8] = b"irohix/2";
 
 const RECORD: u8 = b'r';
 const DATA: u8 = b'd';
