@@ -1,0 +1,10 @@
+StorePath: /nix/store/s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+URL: nar/1kwxq00ck0jzwavwq4zm0p4zj725csbr7a4h7c5vz1myw5vr67fs.nar.zst
+Compression: zstd
+FileHash: sha256:1984jm6a0iz1yhbn60baj61318j2kz97pszy023aslmhirjra1i3
+FileSize: 64920
+NarHash: sha256:1kwxq00ck0jzwavwq4zm0p4zj725csbr7a4h7c5vz1myw5vr67fs
+NarSize: 279592
+References: fnbham638axrrfpkmkhrmkhs50d76cyh-glibc-2.44-79 s8pga4pj15p7yhx2ksgcy12rif9xqbrc-hello-2.12.3
+Deriver: h3xwlj5r8xj3dpx5r7fhv6gx7bikrc99-hello-2.12.3.drv
+Sig: cache.nixos.org-1:poBkYlBuY9VKbTiwDOcXsfgDBWijzTFL0TXBxLi2MSLoAAbCOAtAoawD/kIs1EVA7wENBwfFnP1EXxP+I/N9Bw==

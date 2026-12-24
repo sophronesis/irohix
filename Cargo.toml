@@ -1,0 +1,31 @@
+[package]
+name = "irohix"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Share nix store paths between machines over iroh, checked against cache.nixos.org"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+blake3 = "1.8.9"
+bytes = "1.12.2"
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+data-encoding = "2.11.1"
+if-addrs = "0.16.0"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem", "portmapper"] }
+iroh-dns = { version = "1.7", default-features = false }
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["cache"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tokio-stream = { version = "0.1.19", default-features = false }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
+zstd = "0.14.6"
+
+[dev-dependencies]
+tempfile = "3.27.0"
