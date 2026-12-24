@@ -148,7 +148,7 @@ how it works inside: [docs/design.md](docs/design.md).
 ```bash
 nix develop -c cargo test
 nix flake check                                # everything, needs kvm
-nix build -L .#checks.x86_64-linux.internet    # one vm test: lan, broken, phrase, unsafe, peers, internet
+nix build -L .#checks.x86_64-linux.internet    # one vm test: lan, broken, phrase, unsafe, slow, peers, internet
 ```
 
 MIT.

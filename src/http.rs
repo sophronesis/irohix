@@ -123,7 +123,11 @@ fn status(node: &Node, ours: &Stock) -> String {
             link.holdings(),
             link.received.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
             link.sent.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-            if link.is_benched() { ", ignored for now" } else { "" },
+            match (link.is_benched(), link.is_avoided()) {
+                (true, _) => ", ignored for now",
+                (_, true) => ", stalled",
+                _ => "",
+            },
             if swarm.may_carry(link.as_ref()) { "" } else { ", relay only: not used for packages" },
             if swarm.shares_everything() && !link.everything { ", not in unsafe mode" } else { "" },
         );

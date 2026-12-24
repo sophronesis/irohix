@@ -202,7 +202,7 @@ impl Swarm {
             .iter()
             .filter(|link| link.has(hash) && !link.is_benched() && self.may_carry(link))
             .filter(|link| !except.iter().any(|other| Arc::ptr_eq(link, other)))
-            .min_by_key(|link| link.eta(bytes))
+            .min_by_key(|link| (link.is_avoided(), link.eta(bytes)))
             .cloned()
     }
 

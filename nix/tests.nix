@@ -81,6 +81,14 @@ let
     };
   };
 
+  # one of several that share a phrase, from a file
+  friend = {
+    imports = [ member ];
+    virtualisation.additionalPaths = [ pkgs.coreutils ]; # for own builds
+    environment.etc.phrase.text = "purple tractors sing at midnight"; # a real one is a secret
+    services.irohix.swarmFile = "/etc/phrase";
+  };
+
   # python helpers for all tests
   prelude = ''
     import re
@@ -117,6 +125,9 @@ let
 
     def narinfo(path):
         return "http://127.0.0.1:4764/" + path.removeprefix("/nix/store/")[:32] + ".narinfo"
+
+    def offers(machine, path):
+        machine.wait_until_succeeds(f"curl -sf {narinfo(path)}", timeout=60)
   '';
 
   # a slower network. deleting the old rule also drops the packets still waiting in it
@@ -268,12 +279,6 @@ in
   # own builds, among machines that vouch for each other
   unsafe =
     let
-      private = {
-        imports = [ member ];
-        virtualisation.additionalPaths = [ pkgs.coreutils ];
-        environment.etc.phrase.text = "purple tractors sing at midnight"; # a real one is a secret
-        services.irohix.swarmFile = "/etc/phrase";
-      };
       # whoever builds these gets something else every time, so it shows where a copy is from
       own = pkgs.writeText "own.nix" ''
         let
@@ -296,23 +301,20 @@ in
       {
         inherit cache;
         alice = {
-          imports = [ private ];
+          imports = [ friend ];
           services.irohix.unsafe = true;
         };
         # turns it on later
         bob = {
-          imports = [ private ];
+          imports = [ friend ];
           system.switch.enable = true;
           specialisation.unsafe.configuration.services.irohix.unsafe = true;
         };
-        carol = private;
+        carol = friend;
       }
       ''
         def build(machine, name, options=""):
             return machine.succeed(f"nix-build --no-out-link ${own} -A {name} {options}").strip()
-
-        def offers(machine, path):
-            machine.wait_until_succeeds(f"curl -sf {narinfo(path)}", timeout=60)
 
         start_all()
         cache.wait_for_unit("nginx.service")
@@ -390,6 +392,48 @@ in
             print(bob.succeed("cat output"), journal(bob))
             assert "nobody left who can deliver it" in journal(bob)
             bob.succeed(f"grep -x built output; nix-store --check-validity {big}")
+      '';
+
+  # a slow line with a long queue, like the one of a phone: new packages wait there for many seconds
+  slow =
+    let
+      trusting = {
+        imports = [ friend ];
+        services.irohix.unsafe = true;
+      };
+      # different ones on every machine. nix starts with the big ones, and they keep the line busy
+      own = pkgs.writeText "own.nix" ''
+        let
+          build = name: size: derivation {
+            inherit name;
+            system = "${pkgs.stdenv.hostPlatform.system}";
+            builder = "/bin/sh";
+            args = [ "-c" "''${builtins.storePath ${pkgs.coreutils}}/bin/head -c ''${toString size} /dev/urandom > $out" ];
+          };
+        in
+        builtins.genList (i: build "big-''${toString i}" 1000000) 4
+        ++ builtins.genList (i: build "small-''${toString (10 + i)}" 120000) 20
+      '';
+    in
+    test "slow"
+      {
+        inherit cache;
+        alice = trusting;
+        bob = trusting;
+      }
+      ''
+        start_all()
+        cache.wait_for_unit("nginx.service")
+        ready(alice, bob)
+        own = alice.succeed("nix-build --no-out-link ${own}").split()
+        for path in own:
+            offers(bob, path)
+        alice.succeed("${delayed 30 "2mbit"}")
+        started = time.time()
+        assert bob.succeed("nix-build --no-out-link ${own}").split() == own
+        print(time.time() - started, bob.succeed("irohix status"), journal(bob))
+        rebuilt = [path for path in own if bob.succeed(f"sha256sum {path}") != alice.succeed(f"sha256sum {path}")]
+        assert not rebuilt, f"bob had to build {rebuilt} himself"
       '';
 
   # the fastest source is used, and one that dies is replaced

@@ -2,7 +2,11 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets, tls::CaTlsConfig};
+use iroh::{
+    Endpoint, RelayMode, SecretKey,
+    endpoint::{SendStream, presets},
+    tls::CaTlsConfig,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -89,6 +93,13 @@ impl Shop {
         stock("full", &[&official, &own, &recipe]);
         stock("different", &[&NarInfo { nar_hash: [9; 32], sigs: vec![], ..official.clone() }]);
         Self { official: official.check(&"a".repeat(32), &key).unwrap(), own, recipe, key, dir }
+    }
+
+    /// The own build, the way members in unsafe mode vouch for it.
+    fn vouched(&self) -> Signed {
+        let signer = Keys::new(Some(PHRASE), true).unwrap().signer.unwrap();
+        let trust = Trust { cache: self.key.clone(), swarm: Some(signer.clone()) };
+        trust.check(signer.sign(self.own.clone()), hash(&self.own), true).unwrap()
     }
 
     /// A machine that only shares what is official.
@@ -227,11 +238,7 @@ async fn unsafe_mode_takes_two() {
     }
 
     // a member that says it is not in unsafe mode, but sends such a record anyway
-    let signer = Keys::new(Some(PHRASE), true).unwrap().signer.unwrap();
-    let record = Trust { cache: shop.key.clone(), swarm: Some(signer.clone()) }
-        .check(signer.sign(shop.own.clone()), hash(&shop.own), true)
-        .unwrap()
-        .render();
+    let record = shop.vouched().render();
     for says_so in [true, false] {
         let bob = shop.open_unsafe(Nothing).await;
         let keys = Keys::new(Some(PHRASE), says_so).unwrap();
@@ -376,29 +383,44 @@ async fn endpoint() -> Endpoint {
     Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).alpns(vec![ALPN.to_vec()]).bind().await.unwrap()
 }
 
-/// A member that claims to have the path. This is its answer to all questions, and then it either
-/// ends the answer or `stalls`.
-async fn hostile(keys: Keys, hash: &str, answer: Vec<u8>, stalls: bool) -> Endpoint {
-    let (endpoint, claim) = (endpoint().await, nix32::short(hash).to_be_bytes());
+/// A member that says it has these paths, and does this with every question.
+async fn member<F>(keys: Keys, hashes: &[&str], answer: impl Fn(Vec<u8>, SendStream) -> F + Send + 'static) -> Endpoint
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let endpoint = endpoint().await;
+    let mut claim = [(hashes.len() as u32).to_be_bytes(), [0; 4]].concat();
+    claim.extend(hashes.iter().flat_map(|hash| nix32::short(hash).to_be_bytes()));
     let server = endpoint.clone();
     tokio::spawn(async move {
         let conn = server.accept().await.unwrap().await.unwrap();
         prove(&conn, &keys.proof, Hello { run: [1; 8], everything: keys.signer.is_some() }).await.unwrap();
         let mut list = conn.open_uni().await.unwrap();
-        list.write_all(&[&[0, 0, 0, 1, 0, 0, 0, 0], &claim[..]].concat()).await.unwrap();
-        while let Ok((mut send, _recv)) = conn.accept_bi().await {
-            let answer = [&[1], &answer[..]].concat();
-            tokio::spawn(async move {
-                let _ = send.write_all(&answer).await;
-                if !stalls {
-                    let _ = send.finish();
-                }
-                let _ = send.stopped().await;
-            });
+        list.write_all(&claim).await.unwrap();
+        while let Ok((send, mut recv)) = conn.accept_bi().await {
+            let question = recv.read_to_end(1000).await.unwrap_or_default();
+            tokio::spawn(answer(question, send));
         }
         drop(list);
     });
     endpoint
+}
+
+/// A member that claims to have the path. This is its answer to all questions, and then it either
+/// ends the answer or `stalls`.
+async fn hostile(keys: Keys, hash: &str, answer: Vec<u8>, stalls: bool) -> Endpoint {
+    let answer = [&[1], &answer[..]].concat();
+    member(keys, &[hash], move |_, mut send| {
+        let answer = answer.clone();
+        async move {
+            let _ = send.write_all(&answer).await;
+            if !stalls {
+                let _ = send.finish();
+            }
+            let _ = send.stopped().await;
+        }
+    })
+    .await
 }
 
 /// Of the swarm that is open for everybody.
@@ -440,7 +462,8 @@ async fn hostile_members_achieve_nothing() {
             let (got, complete) = timeout(Duration::from_secs(15), install(&bob, &info)).await.expect("hangs");
             assert!(!complete, "{name}: accepted");
             assert!(got.len() < size, "{name}: nix got as many bytes as it expects");
-            assert!(bob.swarm.best(info.store_hash(), 0, &[]).is_none(), "{name}: would be asked again");
+            let next = bob.swarm.best(info.store_hash(), 0, &[]);
+            assert!(next.is_none_or(|link| stalls && link.is_avoided()), "{name}: would be asked first again");
         }));
     }
     for test in tests {
@@ -512,4 +535,69 @@ async fn absurd_lists_end_the_connection() {
     list.write_all(&[0xff; 8]).await.unwrap();
     timeout(Duration::from_secs(5), conn.closed()).await.expect("still connected");
     until("forgotten", || bob.swarm.links().is_empty()).await;
+}
+
+/// Bob, and a friend who takes `official` and `own` seconds to start with his answer about the
+/// official path and about his own build. After that the content takes 8 s.
+async fn bob_and_a_slow_friend(shop: &Shop, official: u64, own: u64) -> Node {
+    let paths = [(&*shop.official, official), (&shop.own, own)];
+    let answers = paths.map(|(info, late)| (zstd::encode_all(&content(&info.path)[..], 3).unwrap(), late));
+    let keys = Keys::new(Some(PHRASE), true).unwrap();
+    let hashes = paths.map(|(info, _)| hash(info));
+    let friend = member(keys, &hashes, move |question, mut send| {
+        let (packed, late) = answers[usize::from(question[1] == b'b')].clone();
+        async move {
+            sleep(Duration::from_secs(late)).await;
+            let _ = send.write_all(&[1]).await;
+            for piece in packed.chunks(packed.len() / 40) {
+                let _ = send.write_all(piece).await;
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    let (bob, friend) = tokio::join!(shop.open_unsafe(Nothing), friend);
+    introduce(&bob, &friend);
+    until("connected", || bob.swarm.links().iter().any(|link| link.holdings() == 2)).await;
+    bob
+}
+
+#[tokio::test]
+async fn on_a_busy_line_everything_takes_its_turn() {
+    let shop = Shop::new();
+    let own = shop.vouched();
+    // while one package comes in, the first byte of the other one is still in the queue
+    let test = async |official, own_build| {
+        let bob = bob_and_a_slow_friend(&shop, official, own_build).await;
+        let (a, b) = tokio::join!(install(&bob, &shop.official), install(&bob, &own));
+        assert!(a.1 && a.0 == content(&shop.official.path), "{official} {own_build}: official");
+        assert!(b.1 && b.0 == content(&own.path), "{official} {own_build}: own");
+    };
+    tokio::join!(test(0, 7), test(7, 0));
+}
+
+#[tokio::test]
+async fn own_builds_are_worth_waiting_for() {
+    let shop = Shop::new();
+    let bob = bob_and_a_slow_friend(&shop, 7, 7).await;
+    let (_, complete) = install(&bob, &shop.official).await;
+    assert!(!complete, "the main cache should have it, so it is not worth it");
+    let (got, complete) = install(&bob, &shop.vouched()).await;
+    assert!(complete && got == content(&shop.own.path), "nobody else has it");
+}
+
+#[tokio::test]
+async fn nobody_waits_for_a_friend_who_fell_asleep() {
+    let shop = Shop::new();
+    let bob = bob_and_a_slow_friend(&shop, 1000, 1000).await;
+    let another_friend = async {
+        sleep(Duration::from_secs(1)).await; // so the sleeping one is asked first
+        let alice = shop.open_unsafe(Fully).await;
+        introduce(&bob, &alice.swarm.endpoint);
+        alice
+    };
+    let question = timeout(Duration::from_secs(15), bob.offer(hash(&shop.own)));
+    let (answer, _alice) = tokio::join!(question, another_friend);
+    let info = answer.expect("still waiting for the first one").expect("alice has it");
+    let (got, complete) = install(&bob, &info).await;
+    assert!(complete && got == content(&shop.own.path));
 }

@@ -27,6 +27,12 @@ cache.nixos.org is one of the sources. irohix loads half a second's worth from i
 takes over from there if it is at least 1.5x faster than the peer and would be done sooner although it has to
 start at zero. nix does not notice any of this.
 
+slow is not gone: on a slow line everything stands in one long queue, and the first byte of a package can take
+half a minute. so a peer only counts as stalled if **nothing at all** came from it for 5 s, or for 4 pings if that is
+longer (20 s at most). then the next source takes over, and for a minute this peer is only asked for what nobody
+else has. an own build that only this peer has gets a minute, because the alternative is to build it again. if the
+peer is really gone, iroh closes the connection 30 s after its last sign of life.
+
 the last piece is held back until the hash of everything is right. if it is not, irohix cuts the connection,
 ignores that peer for 10 minutes, and nix takes cache.nixos.org.
 
@@ -114,9 +120,10 @@ whole NAR, and NARs are cheap to produce on the fly.
 | `broken` | alice's copies are altered: bob ends up with the genuine ones, or with nothing. irohix is dead: nix works |
 | `phrase` | another phrase or none: sees nothing, gets nothing |
 | `unsafe` | bob turns it on in a running system and gets alice's own build, checked by nix. with the key of another phrase nix refuses it. carol, without unsafe mode, sees nothing. alice dies in the middle: bob builds it himself |
+| `slow` | own builds over 2 Mbit with a long queue: the later ones wait there for 10 s. bob gets all of them and builds none himself |
 | `peers` | the closest peer is asked first. it gets slow or dies: the next one continues. the main cache is faster: taken from there |
 | `internet` | two homes behind two NAT routers with only the phrase in common, own relay and directory. direct connection, and no packages through the relay |
-| `src/tests.rs` | a peer that lies: altered, cut off, endless, garbage, stalling, forged records, absurd lists, no proof. unsafe mode on one side only, and two different builds of one path |
+| `src/tests.rs` | a peer that lies: altered, cut off, endless, garbage, stalling, forged records, absurd lists, no proof. unsafe mode on one side only, and two different builds of one path. a friend who is slow, silent for a while, or asleep |
 
 ## left out on purpose
 
@@ -130,5 +137,7 @@ whole NAR, and NARs are cheap to produce on the fly.
 - the directory record holds 12 members. in larger swarms the newest are in it, and everybody still meets them.
 - LAN discovery is ipv4 only.
 - nix asks a cache without a `Priority` before irohix, some small self-hosted ones are like that.
+- a machine sends 32 packages at a time, to everybody together. whoever asks for one more hears "don't have it", and
+  an own build is then built again. nix asks for 16 at most, so that takes three machines asking the same one.
 - the few old packages that cache.nixos.org has as xz can only come from a peer, or through nix itself.
 - a peer with another architecture has little to offer: an x86 path is no use to an arm machine.

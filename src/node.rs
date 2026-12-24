@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     cache::{self, MainCache},
-    link::{self, Link, transfer_time},
+    link::{self, Link, Stalled, transfer_time},
     narinfo::{NarInfo, Signed, Trust},
     swarm::Swarm,
 };
@@ -70,7 +70,14 @@ impl Node {
     async fn record_from_peer(&self, store_hash: &str, fits: impl Fn(&Signed) -> bool) -> Option<Signed> {
         let mut asked = vec![];
         while let Some(link) = self.swarm.best(store_hash, 0, &asked) {
-            let answer = link.record(store_hash).await.and_then(|info| {
+            asked.push(link.clone());
+            // what the main cache does not know can only come from friends in unsafe mode
+            let another = || self.swarm.best(store_hash, 0, &asked).is_some_and(|next| !next.is_avoided());
+            let answer = link.wait(link.record(store_hash), || !link.everything || another()).await;
+            if let Err(e) = &answer {
+                leave_alone(&link, e);
+            }
+            let answer = answer.and_then(|info| {
                 // the signature does not cover these two
                 let info = info.map(|info| NarInfo { file: None, deriver: None, ..info });
                 info.map(|info| self.trust.check(info, store_hash, link.everything)).transpose()
@@ -80,7 +87,6 @@ impl Node {
                 Ok(_) => {}
                 Err(e) => debug!("record from {}: {e:#}", link.id().fmt_short()),
             }
-            asked.push(link);
         }
         None
     }
@@ -104,8 +110,11 @@ impl Node {
         };
         loop {
             let source = match self.swarm.best(info.store_hash(), job.left, &job.failed) {
-                Some(link) if !self.main_cache_is_faster(&job, &link, link.eta(job.left)) => Source::Peer(link),
                 None if job.no_main_cache => bail!("nobody left who can deliver it"),
+                Some(link) if job.no_main_cache => Source::Peer(link),
+                Some(link) if !link.is_avoided() && !self.main_cache_is_faster(&job, &link, link.eta(job.left)) => {
+                    Source::Peer(link)
+                }
                 _ => Source::MainCache,
             };
             debug!("{}: {:.1} MB left, asking {}", info.name(), job.left as f64 / 1e6, source.name());
@@ -115,7 +124,7 @@ impl Node {
                 (Ok(Outcome::Refused), Source::Peer(link)) => job.failed.push(link),
                 (Err(Trouble::WithSource(e)), Source::Peer(link)) => {
                     info!("{} from {}: {e:#}", info.name(), link.id().fmt_short());
-                    link.bench(Duration::from_secs(60));
+                    leave_alone(&link, &e);
                     job.failed.push(link);
                 }
                 (Err(Trouble::WithSource(e)), Source::MainCache) => {
@@ -158,10 +167,13 @@ impl Node {
         let (info, hash, size) = (job.info, job.info.store_hash(), job.info.nar_size);
         let offset = size - job.left;
         let mut stream = match source {
-            Source::Peer(link) => match link.download(hash, &info.nar_hash, offset, size).await.map_err(WithSource)? {
-                Some(download) => Stream::Peer(download),
-                None => return Ok(Outcome::Refused),
-            },
+            Source::Peer(link) => {
+                let answer = link.download(hash, &info.nar_hash, offset, size);
+                match link.wait(answer, || self.has_choice(job, link)).await.map_err(WithSource)? {
+                    Some(download) => Stream::Peer(link, download),
+                    None => return Ok(Outcome::Refused),
+                }
+            }
             Source::MainCache => Stream::MainCache(self.cache.download(info, offset).await.map_err(WithSource)?),
         };
         if !job.sources.iter().any(|known| known.name() == source.name()) {
@@ -170,7 +182,7 @@ impl Node {
         let mut looked = Instant::now();
         loop {
             let piece = match &mut stream {
-                Stream::Peer(download) => download.next().await,
+                Stream::Peer(link, download) => link.wait(download.next(), || self.has_choice(job, link)).await,
                 Stream::MainCache(download) => download.next().await,
             };
             let piece = piece.and_then(|piece| piece.context("stopped in the middle")).map_err(WithSource)?;
@@ -200,9 +212,7 @@ impl Node {
                 && job.switches < 3
             {
                 looked = Instant::now();
-                let others = [&job.failed[..], std::slice::from_ref(link)].concat();
-                let other = self.swarm.best(hash, job.left, &others);
-                if other.is_some_and(|other| other.eta(job.left) * 2 < link.eta(0))
+                if self.other_peer(job, link).is_some_and(|other| other.eta(job.left) * 2 < link.eta(0))
                     || self.main_cache_is_faster(job, link, link.eta(0))
                 {
                     return Ok(Outcome::LookAgain);
@@ -210,6 +220,24 @@ impl Node {
             }
         }
     }
+
+    /// The best of the other peers that could deliver the rest.
+    fn other_peer(&self, job: &Job, link: &Arc<Link>) -> Option<Arc<Link>> {
+        let others = [&job.failed[..], std::slice::from_ref(link)].concat();
+        self.swarm.best(job.info.store_hash(), job.left, &others).filter(|other| !other.is_avoided())
+    }
+
+    /// Could anybody else deliver this? An official path is on the main cache. If nobody else has an
+    /// own build, nix has to build it again, and that usually takes longer than any slow line.
+    fn has_choice(&self, job: &Job, link: &Arc<Link>) -> bool {
+        job.info.official || self.other_peer(job, link).is_some()
+    }
+}
+
+/// This peer did not deliver. If it was just too slow, it stays the last resort.
+fn leave_alone(link: &Link, e: &anyhow::Error) {
+    let time = Duration::from_secs(60);
+    if e.is::<Stalled>() { link.avoid(time) } else { link.bench(time) }
 }
 
 /// One package on its way to nix.
@@ -242,8 +270,8 @@ impl Source {
     }
 }
 
-enum Stream {
-    Peer(link::Download),
+enum Stream<'a> {
+    Peer(&'a Arc<Link>, link::Download),
     MainCache(cache::Download),
 }
 
