@@ -7,7 +7,7 @@ a nixos module. turn it on, and your nixos machines hand each other store paths 
 
 ```nix
 {
-  inputs.irohix.url = "git+ssh://git@github.com/sophronesis/irohix";
+  inputs.irohix.url = "github:sophronesis/irohix";
 
   outputs = { nixpkgs, irohix, ... }: {
     nixosConfigurations.bob = nixpkgs.lib.nixosSystem {
@@ -108,5 +108,10 @@ nix develop -c cargo test
 nix flake check                                # everything, needs kvm
 nix build -L .#checks.x86_64-linux.internet    # one vm test: lan, broken, phrase, peers, internet
 ```
+
+## see also
+
+[peerix](https://github.com/sophronesis/peerix) is the older project with the same goal, in python, started by
+[cid-chan](https://github.com/cid-chan/peerix). irohix was written from scratch and shares no code with it.
 
 MIT.
