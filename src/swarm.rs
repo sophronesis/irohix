@@ -30,9 +30,10 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    link::{ALPN, Link, prove},
+    link::{ALPN, Hello, Link, prove},
+    narinfo::Signer,
     nix32::short,
-    store::{Holdings, Store},
+    store::{Stock, Store},
 };
 
 /// Uploads at a time, all peers together. Nix asks for 16 paths at once.
@@ -42,18 +43,25 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Everything two machines need to have in common to find and accept each other.
 pub struct Keys {
-    proof: [u8; 32],
+    pub proof: [u8; 32],
     beacon: [u8; 32],
     /// Signs the record in the internet directory. `None`: no phrase, so stay on the LAN.
     directory: Option<SecretKey>,
+    /// Signs the paths the main cache does not know. `None`: not in unsafe mode, don't share them.
+    pub signer: Option<Signer>,
 }
 
 impl Keys {
     /// Without a phrase, all machines without a phrase form one open swarm per LAN.
-    pub fn new(phrase: Option<&str>) -> Result<Self> {
+    ///
+    /// `everything` is unsafe mode. Then nix installs whatever these keys signed, so the phrase is
+    /// worth as much as the root password.
+    pub fn new(phrase: Option<&str>, everything: bool) -> Result<Self> {
         let mut seed = [0; 32];
+        ensure!(phrase.is_some() || !everything, "unsafe mode needs a swarm phrase, or anybody could join");
         if let Some(phrase) = phrase {
-            ensure!(phrase.chars().count() >= 12, "the swarm phrase is too short, use at least 12 characters");
+            let least = if everything { 20 } else { 12 };
+            ensure!(phrase.chars().count() >= least, "the swarm phrase is too short, use at least {least} characters");
             // slow on purpose: others can test guesses against what we send out
             argon2::Argon2::new(
                 argon2::Algorithm::Argon2id,
@@ -67,6 +75,9 @@ impl Keys {
             proof: blake3::derive_key("irohix v1 proof", &seed),
             beacon: blake3::derive_key("irohix v1 beacon", &seed),
             directory: phrase.map(|_| SecretKey::from_bytes(&blake3::derive_key("irohix v1 directory", &seed))),
+            signer: everything.then(|| {
+                Signer::new("irohix-swarm-1", SecretKey::from_bytes(&blake3::derive_key("irohix v1 signature", &seed)))
+            }),
         })
     }
 
@@ -89,10 +100,9 @@ pub struct Swarm {
     pub endpoint: Endpoint,
     keys: Keys,
     allow_relay: bool,
-    /// Random, new on every start.
-    run: [u8; 8],
+    hello: Hello,
     store: Arc<Store>,
-    ours: watch::Receiver<Arc<Holdings>>,
+    ours: watch::Receiver<Stock>,
     uploads: Arc<Semaphore>,
     links: RwLock<Vec<Arc<Link>>>,
     contacts: Mutex<HashMap<EndpointId, Contact>>,
@@ -119,7 +129,7 @@ impl Swarm {
         secret: SecretKey,
         options: Options,
         store: Arc<Store>,
-        ours: watch::Receiver<Arc<Holdings>>,
+        ours: watch::Receiver<Stock>,
     ) -> Result<Arc<Self>> {
         let transport = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(128u32.into())
@@ -149,9 +159,9 @@ impl Swarm {
 
         let swarm = Arc::new(Self {
             endpoint,
-            keys,
             allow_relay: options.allow_relay,
-            run: rand::random(),
+            hello: Hello { run: rand::random(), everything: keys.signer.is_some() },
+            keys,
             store,
             ours,
             uploads: Arc::new(Semaphore::new(UPLOADS)),
@@ -171,6 +181,11 @@ impl Swarm {
 
     pub fn is_private(&self) -> bool {
         self.keys.is_private()
+    }
+
+    /// In unsafe mode.
+    pub fn shares_everything(&self) -> bool {
+        self.hello.everything
     }
 
     pub fn links(&self) -> Vec<Arc<Link>> {
@@ -227,8 +242,8 @@ impl Swarm {
     /// Looks after one connection from the proof to the end.
     async fn run_link(self: Arc<Self>, conn: Connection) {
         let id = conn.remote_id();
-        let run = match timeout(DIAL_TIMEOUT, prove(&conn, &self.keys.proof, self.run)).await {
-            Ok(Ok(run)) => run,
+        let theirs = match timeout(DIAL_TIMEOUT, prove(&conn, &self.keys.proof, self.hello)).await {
+            Ok(Ok(hello)) => hello,
             other => {
                 let why = other.map_or_else(|_| anyhow!("timed out"), |r| r.unwrap_err());
                 info!("{} is not in our swarm: {why:#}", id.fmt_short());
@@ -236,7 +251,7 @@ impl Swarm {
                 return;
             }
         };
-        let link = Link::new(conn, run);
+        let link = Link::new(conn, self.hello, theirs);
         {
             let mut links = self.links.write().unwrap();
             // both sides may have dialed at the same time. then both keep the one that the smaller
@@ -244,7 +259,7 @@ impl Swarm {
             let first = |link: &Link| (link.conn.side() == Side::Client) == (self.endpoint.id() < id);
             let old = links.iter().position(|old| old.id() == id);
             let unwanted = match old {
-                Some(i) => links[i].run == run && first(&links[i]) && !first(&link),
+                Some(i) => links[i].run == link.run && first(&links[i]) && !first(&link),
                 None => links.len() >= MAX_LINKS,
             };
             if unwanted {
@@ -563,11 +578,22 @@ mod tests {
 
     #[test]
     fn phrases_lead_to_different_keys() {
-        let keys = |phrase| Keys::new(phrase).unwrap();
+        let keys = |phrase| Keys::new(phrase, false).unwrap();
         let (a, b, open) = (keys(Some("purple tractors")), keys(Some("purple tractor!")), keys(None));
         assert!(a.proof != b.proof && a.beacon != b.beacon && a.proof != open.proof);
         assert!(a.directory.unwrap().public() != b.directory.unwrap().public() && open.directory.is_none());
-        assert!(Keys::new(Some("tractors")).is_err(), "too short");
+        assert!(Keys::new(Some("tractors"), false).is_err(), "too short");
+    }
+
+    #[test]
+    fn unsafe_mode_wants_a_good_phrase() {
+        assert!(Keys::new(None, true).is_err(), "anybody could join");
+        assert!(Keys::new(Some("purple tractors"), true).is_err(), "too short for that");
+        let key = |phrase| Keys::new(Some(phrase), true).unwrap().signer.unwrap().public().to_string();
+        let ours = key("purple tractors sing at midnight");
+        assert!(ours.starts_with("irohix-swarm-1:") && ours != key("purple tractors sing at noon"));
+        assert_eq!(ours, key("purple tractors sing at midnight"), "all members have the same key");
+        assert!(Keys::new(Some("purple tractors sing at midnight"), false).unwrap().signer.is_none());
     }
 
     #[test]

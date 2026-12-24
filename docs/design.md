@@ -30,12 +30,35 @@ start at zero. nix does not notice any of this.
 the last piece is held back until the hash of everything is right. if it is not, irohix cuts the connection,
 ignores that peer for 10 minutes, and nix takes cache.nixos.org.
 
+if nobody can deliver the rest, the connection ends in the middle. nix would call that an error, and give up if no
+other cache has the path. so irohix says it could continue at any byte. nix comes back for the rest, hears that it
+is gone, and goes on as if it had never been there: next cache, or it builds the path itself.
+
 ## the one check
 
 everything rests on `NarInfo::check` in `src/narinfo.rs`. a record only becomes a `Signed` if the pinned key
 signed it, and the rest of the program only works with `Signed`. so it does not matter who handed the record
 over: cache.nixos.org, our own database or a peer. what the signature does not cover is dropped from a peer's
 record. the list of paths we offer goes through the same check, which is why own builds stay invisible.
+
+## unsafe mode
+
+own builds have no signature from cache.nixos.org. in unsafe mode there is a second key for them, `irohix-swarm-1`.
+it is made from the phrase, so every member has it.
+
+- **the sender signs** at the moment somebody asks. the store and nix's database are not touched.
+- **the check is the same**, with one more key (`Trust` in `src/narinfo.rs`). it only counts between two machines
+  that both said they are in unsafe mode. that is part of the proof at the start of a connection. towards all others
+  own builds look like something we don't have.
+- **nix keeps checking signatures.** the simpler way would be `?trusted=true` for our address: then nix checks
+  nothing at all, and any program that takes the port while irohix is down can hand root anything it likes. instead
+  `irohix-trust.service` writes the public key to `/run/irohix-trust/nix.conf`, and nix.conf includes that file. it
+  can't be in nix.conf itself, because the phrase is not known while the configuration is built.
+- **cache.nixos.org goes first.** its record is asked for before any peer's. only if it does not have the path, or
+  can't be reached, the swarm's signature is enough.
+- **two builds of one path can differ.** so a question for content says which content, by its hash. a peer with
+  another build answers "don't have it" instead of sending something that looks like an attack. the download address
+  nix gets carries the hash too, because nix remembers records for up to 30 days.
 
 ## how machines find each other
 
@@ -58,13 +81,13 @@ alpn `irohix/1`, numbers big endian.
 
 | stream | sent | answer |
 |---|---|---|
-| first one, by the dialer | run number, proof | run number, proof |
+| first one, by the dialer | run number, mode, proof | run number, mode, proof |
 | one each way, stays open | counts, short hashes added, removed | - |
 | one per question | `r`, store hash | 1, signed record |
-| one per question | `d`, store hash, offset | 1, NAR from that offset, zstd |
+| one per question | `d`, store hash, NAR hash, offset | 1, NAR from that offset, zstd |
 
-no path, or too busy: a single 0. the run number changes on every start, so a restarted peer replaces its own
-dead connection right away.
+no path, other content, or too busy: a single 0. the run number changes on every start, so a restarted peer
+replaces its own dead connection right away. mode is 1 in unsafe mode, and the proof covers it.
 
 not iroh-blobs: that wants every file hashed with blake3 up front. nix already gives us a signed sha256 of the
 whole NAR, and NARs are cheap to produce on the fly.
@@ -81,7 +104,7 @@ whole NAR, and NARs are cheap to produce on the fly.
 | `cache.rs` | cache.nixos.org: records, speed, content |
 | `node.rs` | answers nix: which source, when to switch, the hash |
 | `http.rs` | the side nix talks to, on localhost only. web pages can't use it through a browser |
-| `nix/module.nix` | the service without privileges, the firewall, the extra substituter |
+| `nix/module.nix` | the service without privileges, the firewall, the extra substituter, and for unsafe mode the key in nix.conf |
 
 ## tests
 
@@ -90,14 +113,15 @@ whole NAR, and NARs are cheap to produce on the fly.
 | `lan` | two VMs, only `enable = true`: bob installs from alice while the main cache can't deliver a byte, and also while it is down. alice's own builds stay invisible |
 | `broken` | alice's copies are altered: bob ends up with the genuine ones, or with nothing. irohix is dead: nix works |
 | `phrase` | another phrase or none: sees nothing, gets nothing |
+| `unsafe` | bob turns it on in a running system and gets alice's own build, checked by nix. with the key of another phrase nix refuses it. carol, without unsafe mode, sees nothing. alice dies in the middle: bob builds it himself |
 | `peers` | the closest peer is asked first. it gets slow or dies: the next one continues. the main cache is faster: taken from there |
 | `internet` | two homes behind two NAT routers with only the phrase in common, own relay and directory. direct connection, and no packages through the relay |
-| `src/tests.rs` | a peer that lies: altered, cut off, endless, garbage, stalling, forged records, absurd lists, no proof |
+| `src/tests.rs` | a peer that lies: altered, cut off, endless, garbage, stalling, forged records, absurd lists, no proof. unsafe mode on one side only, and two different builds of one path |
 
 ## left out on purpose
 
-- **own builds.** nobody signs those but you, so they need a second trust model.
 - **big public swarms.** everybody connects to everybody.
+- **a trust level per machine.** in unsafe mode every member can do everything on the others.
 - dashboards, trackers, reputation scores.
 
 ## known limits

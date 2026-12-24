@@ -2,11 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use iroh::{
-    Endpoint, RelayMode, SecretKey,
-    endpoint::{Connection, RecvStream, SendStream, presets},
-    tls::CaTlsConfig,
-};
+use iroh::{Endpoint, RelayMode, SecretKey, endpoint::presets, tls::CaTlsConfig};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -17,9 +13,9 @@ use tokio::{
 use crate::{
     cache::MainCache,
     http,
-    link::{ALPN, prove},
+    link::{ALPN, Hello, prove},
     nar,
-    narinfo::{NarInfo, Signed, TrustedKey, tests::sign},
+    narinfo::{NarInfo, Signed, Signer, Trust, TrustedKey},
     nix32,
     node::Node,
     store::Store,
@@ -29,28 +25,39 @@ use crate::{
 const PHRASE: &str = "purple tractors sing at midnight";
 const NOWHERE: &str = "http://127.0.0.1:9";
 
-/// A nix store with one path from the main cache and one that was built here.
+/// A few nix stores, all with the same main cache.
 struct Shop {
     dir: tempfile::TempDir,
     key: TrustedKey,
+    /// A path from the main cache.
     official: Signed,
-    own: String,
+    /// One that was built here, and its build recipe.
+    own: NarInfo,
+    recipe: NarInfo,
 }
+
+/// What a machine has in its store.
+#[derive(Clone, Copy, PartialEq)]
+enum Stocked {
+    Nothing,
+    /// The official path, the own one and its recipe.
+    Fully,
+    /// The official path, but built here, with a different result.
+    Differently,
+}
+use Stocked::{Differently, Fully, Nothing};
 
 impl Shop {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("store");
-        let secret = SecretKey::from_bytes(&[7; 32]);
-        let key =
-            TrustedKey::parse(&format!("test-1:{}", data_encoding::BASE64.encode(secret.public().as_bytes()))).unwrap();
+        let main_cache = Signer::new("test-1", SecretKey::from_bytes(&[7; 32]));
+        let key = TrustedKey::parse(&main_cache.public().to_string()).unwrap();
 
-        let add = |hash: &str, signed: bool| {
-            let path = store.join(format!("{hash}-thing"));
+        let add = |hash: char, name: &str| {
+            let path = dir.path().join("store").join(format!("{}-{name}", hash.to_string().repeat(32)));
             nar::tests::sample(&path);
-            let mut dump = vec![];
-            nar::write(&path, 0, &mut dump).unwrap();
-            let info = NarInfo {
+            let dump = content(path.to_str().unwrap());
+            NarInfo {
                 path: path.to_str().unwrap().into(),
                 nar_hash: sha2::Digest::finalize(sha2::Digest::chain_update(sha2::Sha256::default(), &dump)).into(),
                 nar_size: dump.len() as u64,
@@ -58,47 +65,55 @@ impl Shop {
                 sigs: vec!["somebody-1:AAAA".into()],
                 deriver: None,
                 file: None,
-            };
-            if signed { sign(info, "test-1", &secret) } else { info }
+            }
         };
-        let (official, own) = ("a".repeat(32), "b".repeat(32));
-        let infos = [add(&official, true), add(&own, false)];
+        let (official, own, recipe) = (main_cache.sign(add('a', "thing")), add('b', "thing"), add('c', "thing.drv"));
 
-        let db = rusqlite::Connection::open(dir.path().join("db")).unwrap();
-        db.execute_batch(
-            "create table ValidPaths (id integer primary key, path text, hash text, narSize integer, deriver text, sigs text);
-             create table Refs (referrer integer, reference integer);",
-        )
-        .unwrap();
-        for info in &infos {
-            let hash = format!("sha256:{}", data_encoding::HEXLOWER.encode(&info.nar_hash));
-            db.execute(
-                "insert into ValidPaths (path, hash, narSize, sigs) values (?, ?, ?, ?)",
-                (&info.path, hash, info.nar_size as i64, info.sigs.join(" ")),
+        let stock = |name: &str, infos: &[&NarInfo]| {
+            let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
+            db.execute_batch(
+                "create table ValidPaths (id integer primary key, path text, hash text, narSize integer, deriver text, sigs text);
+                 create table Refs (referrer integer, reference integer);",
             )
             .unwrap();
-        }
-        let [info, _] = infos;
-        Self { official: info.check(&official, &key).unwrap(), own, key, dir }
-    }
-
-    fn content(&self) -> Vec<u8> {
-        let mut dump = vec![];
-        nar::write(&PathBuf::from(&self.official.path), 0, &mut dump).unwrap();
-        dump
-    }
-
-    /// A machine with this store, or with one it can't share anything from.
-    async fn open(&self, phrase: Option<&str>, stocked: bool) -> Node {
-        let key = if stocked {
-            self.key.clone()
-        } else {
-            TrustedKey::parse("cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=").unwrap()
+            for info in infos {
+                let hash = format!("sha256:{}", data_encoding::HEXLOWER.encode(&info.nar_hash));
+                db.execute(
+                    "insert into ValidPaths (path, hash, narSize, sigs) values (?, ?, ?, ?)",
+                    (&info.path, hash, info.nar_size as i64, info.sigs.join(" ")),
+                )
+                .unwrap();
+            }
         };
-        let store =
-            Store::open(&self.dir.path().join("db"), self.dir.path().join("store").to_str().unwrap(), key).unwrap();
+        stock("nothing", &[]);
+        stock("full", &[&official, &own, &recipe]);
+        stock("different", &[&NarInfo { nar_hash: [9; 32], sigs: vec![], ..official.clone() }]);
+        Self { official: official.check(&"a".repeat(32), &key).unwrap(), own, recipe, key, dir }
+    }
+
+    /// A machine that only shares what is official.
+    async fn open(&self, phrase: Option<&str>, stocked: Stocked) -> Node {
+        self.start(Keys::new(phrase, false).unwrap(), stocked).await
+    }
+
+    /// One in unsafe mode.
+    async fn open_unsafe(&self, stocked: Stocked) -> Node {
+        self.start(Keys::new(Some(PHRASE), true).unwrap(), stocked).await
+    }
+
+    async fn start(&self, keys: Keys, stocked: Stocked) -> Node {
+        let trust = Arc::new(Trust { cache: self.key.clone(), swarm: keys.signer.clone() });
+        let db = match stocked {
+            Nothing => "nothing",
+            Fully => "full",
+            Differently => "different",
+        };
+        let dir = self.dir.path();
+        let store = Store::open(&dir.join(db), dir.join("store").to_str().unwrap(), trust.clone()).unwrap();
         let ours = store.inventory().unwrap().refresh(&store).unwrap().unwrap();
-        assert_eq!(ours.len(), usize::from(stocked), "only the official path is on offer");
+        let own = usize::from(keys.signer.is_some() && stocked != Nothing);
+        assert_eq!(ours.official.len(), usize::from(stocked == Fully), "only the official path is for everybody");
+        assert_eq!(ours.everything.len(), ours.official.len() + own, "the recipe is for nobody");
         let options = Options {
             port: 0,
             beacon_port: 0,
@@ -108,13 +123,22 @@ impl Shop {
             tls: CaTlsConfig::embedded(),
         };
         // keep the sender, or everybody hangs up
-        let ours = Box::leak(Box::new(watch::channel(Arc::new(ours)))).1.clone();
-        let swarm = Swarm::start(Keys::new(phrase).unwrap(), SecretKey::generate(), options, Arc::new(store), ours)
-            .await
-            .unwrap();
+        let ours = Box::leak(Box::new(watch::channel(ours))).1.clone();
+        let swarm = Swarm::start(keys, SecretKey::generate(), options, Arc::new(store), ours).await.unwrap();
         let cache = MainCache::new(http_client(&swarm.endpoint).unwrap(), NOWHERE, self.key.clone());
-        Node::new(swarm, cache)
+        Node::new(swarm, cache, trust)
     }
+}
+
+/// A path the way it goes over the wire.
+fn content(path: &str) -> Vec<u8> {
+    let mut dump = vec![];
+    nar::write(&PathBuf::from(path), 0, &mut dump).unwrap();
+    dump
+}
+
+fn hash(info: &NarInfo) -> &str {
+    &info.path.rsplit_once('/').unwrap().1[..32]
 }
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -131,7 +155,7 @@ fn introduce(a: &Node, b: &Endpoint) {
     a.swarm.meet(b.id(), Some(([127, 0, 0, 1], port).into()), true);
 }
 
-/// What nix gets if it asks `node` for the official path: the bytes, and if the end was reached.
+/// What nix gets if it asks `node` for this path: the bytes, and if the end was reached.
 async fn install(node: &Node, info: &Signed) -> (Vec<u8>, bool) {
     let (tx, mut rx) = mpsc::channel(4);
     let mut got = vec![];
@@ -146,7 +170,7 @@ async fn install(node: &Node, info: &Signed) -> (Vec<u8>, bool) {
 #[tokio::test]
 async fn friends_share_official_paths_only() {
     let shop = Shop::new();
-    let (alice, bob) = (shop.open(Some(PHRASE), true).await, shop.open(Some(PHRASE), false).await);
+    let (alice, bob) = (shop.open(Some(PHRASE), Fully).await, shop.open(Some(PHRASE), Nothing).await);
     // both dial at the same time
     introduce(&alice, &bob.swarm.endpoint);
     introduce(&bob, &alice.swarm.endpoint);
@@ -156,24 +180,91 @@ async fn friends_share_official_paths_only() {
     // the main cache is out of reach, so the record comes from alice too
     let info = bob.offer(hash).await.expect("alice has it");
     let (got, complete) = install(&bob, &info).await;
-    assert!(complete && got == shop.content());
+    assert!(complete && got == content(&info.path));
 
     // guessing the hash of something alice built herself does not help
-    let link = bob.swarm.links()[0].clone();
-    assert!(link.record(&shop.own).await.unwrap().is_none());
-    assert!(link.download(&shop.own, 0, 1000).await.unwrap().is_none());
-    assert!(link.record("../../../../../etc/shadow-aaaaaa").await.is_err());
+    stays_hidden(&bob, &shop.own).await;
+    assert!(bob.swarm.links()[0].record("../../../../../etc/shadow-aaaaaa").await.is_err());
 
     sleep(Duration::from_secs(4)).await;
     assert_eq!((alice.swarm.links().len(), bob.swarm.links().len()), (1, 1), "one connection is enough");
 }
 
+/// `node` is connected to one machine that has this path but does not tell, whatever it is asked.
+async fn stays_hidden(node: &Node, info: &NarInfo) {
+    assert!(node.swarm.best(hash(info), 0, &[]).is_none());
+    let link = node.swarm.links()[0].clone();
+    assert!(link.record(hash(info)).await.unwrap().is_none());
+    assert!(link.download(hash(info), &info.nar_hash, 0, 1000).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn in_unsafe_mode_friends_share_everything() {
+    let shop = Shop::new();
+    let (alice, bob) = (shop.open_unsafe(Fully).await, shop.open_unsafe(Nothing).await);
+    introduce(&bob, &alice.swarm.endpoint);
+    until("bob knows what alice has", || bob.swarm.links().iter().any(|link| link.holdings() == 2)).await;
+    for (info, official) in [(&*shop.official, true), (&shop.own, false)] {
+        let signed = bob.offer(hash(info)).await.expect("alice has it");
+        assert!(signed.official == official && signed.nar_hash == info.nar_hash);
+        // nix knows the swarm's key only if somebody told it
+        let nix = NarInfo::parse(&signed.render()).unwrap();
+        assert_eq!(nix.check(hash(info), &shop.key).is_ok(), official);
+        let (got, complete) = install(&bob, &signed).await;
+        assert!(complete && got == content(&info.path));
+    }
+    stays_hidden(&bob, &shop.recipe).await;
+}
+
+#[tokio::test]
+async fn unsafe_mode_takes_two() {
+    let shop = Shop::new();
+    let (safe, wild) = (shop.open(Some(PHRASE), Fully).await, shop.open_unsafe(Fully).await);
+    introduce(&safe, &wild.swarm.endpoint);
+    for node in [&safe, &wild] {
+        until("connected", || node.swarm.best(hash(&shop.official), 0, &[]).is_some()).await;
+        stays_hidden(node, &shop.own).await;
+    }
+
+    // a member that says it is not in unsafe mode, but sends such a record anyway
+    let signer = Keys::new(Some(PHRASE), true).unwrap().signer.unwrap();
+    let record = Trust { cache: shop.key.clone(), swarm: Some(signer.clone()) }
+        .check(signer.sign(shop.own.clone()), hash(&shop.own), true)
+        .unwrap()
+        .render();
+    for says_so in [true, false] {
+        let bob = shop.open_unsafe(Nothing).await;
+        let keys = Keys::new(Some(PHRASE), says_so).unwrap();
+        let mallory = hostile(keys, hash(&shop.own), record.clone().into_bytes(), false).await;
+        introduce(&bob, &mallory);
+        until("connected", || bob.swarm.best(hash(&shop.own), 0, &[]).is_some()).await;
+        assert_eq!(bob.offer(hash(&shop.own)).await.is_some(), says_so);
+    }
+}
+
+#[tokio::test]
+async fn another_build_of_an_official_path_is_no_reason_to_be_angry() {
+    let shop = Shop::new();
+    let (alice, bob) = (shop.open_unsafe(Differently).await, shop.open_unsafe(Nothing).await);
+    introduce(&bob, &alice.swarm.endpoint);
+    until("alice is there", || bob.swarm.best(hash(&shop.official), 0, &[]).is_some()).await;
+    let (got, complete) = install(&bob, &shop.official).await;
+    assert!(!complete && got.is_empty(), "she has something else");
+    assert!(!bob.swarm.links()[0].is_benched(), "and she said so");
+
+    let carol = shop.open_unsafe(Fully).await;
+    introduce(&bob, &carol.swarm.endpoint);
+    until("carol is there", || bob.swarm.links().iter().any(|link| link.holdings() == 2)).await;
+    let (got, complete) = install(&bob, &shop.official).await;
+    assert!(complete && got == content(&shop.official.path));
+}
+
 #[tokio::test]
 async fn strangers_stay_outside() {
     let shop = Shop::new();
-    let alice = shop.open(Some(PHRASE), true).await;
+    let alice = shop.open(Some(PHRASE), Fully).await;
     for phrase in [Some("green tractors sing at midnight"), None] {
-        let mallory = shop.open(phrase, false).await;
+        let mallory = shop.open(phrase, Nothing).await;
         introduce(&mallory, &alice.swarm.endpoint);
         introduce(&alice, &mallory.swarm.endpoint);
         sleep(Duration::from_secs(1)).await;
@@ -188,7 +279,8 @@ async fn strangers_stay_outside() {
     for _ in 0..2 {
         let answer: anyhow::Result<Vec<u8>> = async {
             let (mut send, mut recv) = conn.open_bi().await?;
-            send.write_all(&[b"d", shop.official.store_hash().as_bytes(), &[0; 8]].concat()).await?;
+            let question = [b"d", hash(&shop.official).as_bytes(), &shop.official.nar_hash, &[0; 8]].concat();
+            send.write_all(&question).await?;
             send.finish()?;
             Ok(recv.read_to_end(1 << 20).await?)
         }
@@ -197,20 +289,51 @@ async fn strangers_stay_outside() {
     }
 }
 
-#[tokio::test]
-async fn web_pages_get_no_answer() {
-    let node = Arc::new(Shop::new().open(None, false).await);
+/// Asks the local binary cache of `node` for a file, with a client as simple as it gets.
+async fn local_cache(node: Node) -> impl AsyncFn(&str, &str) -> Vec<u8> {
     let listener = http::listen(0).await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(http::serve(listener, node, watch::channel(Default::default()).1, 5));
-    let ask = async |headers: &str| {
+    tokio::spawn(http::serve(listener, Arc::new(node), watch::channel(Default::default()).1, 5));
+    async move |file: &str, headers: &str| {
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        let question = format!("GET /status HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        let question = format!("GET /{file} HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
         stream.write_all(question.as_bytes()).await.unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).await.unwrap();
+        let mut answer = vec![];
+        stream.read_to_end(&mut answer).await.unwrap();
         answer
-    };
+    }
+}
+
+#[tokio::test]
+async fn nix_gets_the_content_it_was_promised() {
+    let shop = Shop::new();
+    let (alice, bob) = (shop.open_unsafe(Fully).await, shop.open_unsafe(Nothing).await);
+    introduce(&bob, &alice.swarm.endpoint);
+    until("alice is there", || bob.swarm.best(hash(&shop.own), 0, &[]).is_some()).await;
+    let ask = local_cache(bob).await;
+    let address = |nar_hash: &[u8; 32]| format!("nar/{}-{}.nar", hash(&shop.own), nix32::encode(nar_hash));
+
+    // nix may still remember the record from last week, so it can ask for the content right away
+    for _ in 0..2 {
+        assert!(ask(&address(&shop.own.nar_hash), "").await.ends_with(&content(&shop.own.path)));
+        let record = String::from_utf8(ask(&format!("{}.narinfo", hash(&shop.own)), "").await).unwrap();
+        assert!(record.contains(&format!("URL: {}\n", address(&shop.own.nar_hash))));
+    }
+    // it lost the connection in the middle. then there is no point in continuing here
+    let gone = ask(&address(&shop.own.nar_hash), "Range: bytes=1000-\r\n").await;
+    assert!(gone.starts_with(b"HTTP/1.1 404"));
+
+    // nix remembers a record, but that was another build than the one alice has now
+    assert!(ask(&address(&[9; 32]), "").await.starts_with(b"HTTP/1.1 404"));
+    for nonsense in ["nar/x.nar".into(), format!("nar/{}.nar", hash(&shop.own)), address(&[9; 32]).replace('-', "/")] {
+        assert!(ask(&nonsense, "").await.starts_with(b"HTTP/1.1 404"), "{nonsense}");
+    }
+}
+
+#[tokio::test]
+async fn web_pages_get_no_answer() {
+    let ask = local_cache(Shop::new().open(None, Nothing).await).await;
+    let ask = async |headers: &str| String::from_utf8(ask("status", headers).await).unwrap();
     for fine in ["", "Host: 127.0.0.1:4764\r\n", "Host: localhost\r\n"] {
         assert!(ask(fine).await.contains("main cache"), "{fine}");
     }
@@ -227,7 +350,7 @@ async fn web_pages_get_no_answer() {
 #[tokio::test]
 async fn beacons_only_reach_the_same_swarm() {
     let shop = Shop::new();
-    let open = async |phrase| shop.open(phrase, false).await.swarm;
+    let open = async |phrase| shop.open(phrase, Nothing).await.swarm;
     let (alice, bob, carol) = (open(Some(PHRASE)).await, open(Some(PHRASE)).await, open(Some("another phrase")).await);
     let (near, far) = (([127, 0, 0, 1], 4765).into(), ([1, 2, 3, 4], 4765).into());
 
@@ -253,38 +376,40 @@ async fn endpoint() -> Endpoint {
     Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).alpns(vec![ALPN.to_vec()]).bind().await.unwrap()
 }
 
-/// A member that knows the phrase, claims to have the path, and then answers like `behave` says.
-async fn hostile<F>(hash: &str, behave: impl Fn(u8, SendStream, RecvStream) -> F + Send + 'static) -> Endpoint
-where
-    F: Future<Output = ()> + Send + 'static,
-{
+/// A member that claims to have the path. This is its answer to all questions, and then it either
+/// ends the answer or `stalls`.
+async fn hostile(keys: Keys, hash: &str, answer: Vec<u8>, stalls: bool) -> Endpoint {
     let (endpoint, claim) = (endpoint().await, nix32::short(hash).to_be_bytes());
     let server = endpoint.clone();
     tokio::spawn(async move {
-        let conn: Connection = server.accept().await.unwrap().await.unwrap();
-        let proof = blake3::derive_key("irohix v1 proof", &seed());
-        prove(&conn, &proof, [1; 8]).await.unwrap();
+        let conn = server.accept().await.unwrap().await.unwrap();
+        prove(&conn, &keys.proof, Hello { run: [1; 8], everything: keys.signer.is_some() }).await.unwrap();
         let mut list = conn.open_uni().await.unwrap();
         list.write_all(&[&[0, 0, 0, 1, 0, 0, 0, 0], &claim[..]].concat()).await.unwrap();
-        while let Ok((send, mut recv)) = conn.accept_bi().await {
-            let mut kind = [0];
-            recv.read_exact(&mut kind).await.unwrap();
-            tokio::spawn(behave(kind[0], send, recv));
+        while let Ok((mut send, _recv)) = conn.accept_bi().await {
+            let answer = [&[1], &answer[..]].concat();
+            tokio::spawn(async move {
+                let _ = send.write_all(&answer).await;
+                if !stalls {
+                    let _ = send.finish();
+                }
+                let _ = send.stopped().await;
+            });
         }
         drop(list);
     });
     endpoint
 }
 
-/// Without a phrase.
-fn seed() -> [u8; 32] {
-    [0; 32]
+/// Of the swarm that is open for everybody.
+fn no_phrase() -> Keys {
+    Keys::new(None, false).unwrap()
 }
 
 #[tokio::test]
 async fn hostile_members_achieve_nothing() {
     let shop = Shop::new();
-    let content = shop.content();
+    let content = content(&shop.official.path);
     let pack = |data: &[u8]| zstd::encode_all(data, 3).unwrap();
     let altered = {
         let mut data = content.clone();
@@ -295,32 +420,21 @@ async fn hostile_members_achieve_nothing() {
     std::io::copy(&mut std::io::Read::take(std::io::repeat(0), 3 << 30), &mut bomb).unwrap();
 
     let answers: Vec<(&str, Vec<u8>, bool)> = vec![
-        ("one altered byte", altered, true),
-        ("too short", pack(&content[..400_000]), true),
-        ("too long", pack(&[&content[..], b"more"].concat()), true),
-        ("not packed", content.clone(), true),
-        ("garbage", vec![0x5a; 100_000], true),
-        ("nothing", vec![], true),
-        ("3 GB of zeros", bomb.finish().unwrap(), true),
-        ("stops, but stays connected", pack(&content)[..300].to_vec(), false),
+        ("one altered byte", altered, false),
+        ("too short", pack(&content[..400_000]), false),
+        ("too long", pack(&[&content[..], b"more"].concat()), false),
+        ("not packed", content.clone(), false),
+        ("garbage", vec![0x5a; 100_000], false),
+        ("nothing", vec![], false),
+        ("3 GB of zeros", bomb.finish().unwrap(), false),
+        ("stops, but stays connected", pack(&content)[..300].to_vec(), true),
     ];
     let mut tests = vec![];
-    for (name, answer, finish) in answers {
-        let (bob, info) = (shop.open(None, false).await, shop.official.clone());
+    for (name, answer, stalls) in answers {
+        let (bob, info) = (shop.open(None, Nothing).await, shop.official.clone());
         let size = content.len();
         tests.push(tokio::spawn(async move {
-            let mallory = hostile(info.store_hash(), move |_, mut send, _| {
-                let answer = answer.clone();
-                async move {
-                    let _ = send.write_all(&[1]).await;
-                    let _ = send.write_all(&answer).await;
-                    if finish {
-                        let _ = send.finish();
-                    }
-                    let _ = send.stopped().await;
-                }
-            })
-            .await;
+            let mallory = hostile(no_phrase(), info.store_hash(), answer, stalls).await;
             introduce(&bob, &mallory);
             until("connected", || bob.swarm.best(info.store_hash(), 0, &[]).is_some()).await;
             let (got, complete) = timeout(Duration::from_secs(15), install(&bob, &info)).await.expect("hangs");
@@ -337,33 +451,25 @@ async fn hostile_members_achieve_nothing() {
 #[tokio::test]
 async fn an_honest_peer_makes_up_for_a_hostile_one() {
     let shop = Shop::new();
-    let (alice, bob) = (shop.open(None, true).await, shop.open(None, false).await);
+    let (alice, bob) = (shop.open(None, Fully).await, shop.open(None, Nothing).await);
+    let (hash, content) = (shop.official.store_hash(), content(&shop.official.path));
     // sends the first half and disappears
-    let half = zstd::encode_all(&shop.content()[..350_000], 3).unwrap();
-    let mallory = hostile(shop.official.store_hash(), move |_, mut send, _| {
-        let half = half.clone();
-        async move {
-            let _ = send.write_all(&[1]).await;
-            let _ = send.write_all(&half).await;
-            let _ = send.finish();
-            let _ = send.stopped().await;
-        }
-    })
-    .await;
-    let hash = shop.official.store_hash();
+    let half = zstd::encode_all(&content[..350_000], 3).unwrap();
+    let mallory = hostile(no_phrase(), hash, half, false).await;
     introduce(&bob, &mallory);
     until("mallory is there", || bob.swarm.best(hash, 0, &[]).is_some()).await;
     introduce(&bob, &alice.swarm.endpoint);
     until("alice is there", || bob.swarm.links().iter().filter(|link| link.holdings() == 1).count() == 2).await;
     for _ in 0..3 {
         let (got, complete) = install(&bob, &shop.official).await;
-        assert!(complete && got == shop.content());
+        assert!(complete && got == content);
     }
 }
 
 #[tokio::test]
 async fn forged_records_are_refused() {
     let shop = Shop::new();
+    let hash = shop.official.store_hash();
     let real = shop.official.render();
     let other_hash = nix32::encode(&[9; 32]);
     let real_hash = nix32::encode(&shop.official.nar_hash);
@@ -375,32 +481,33 @@ async fn forged_records_are_refused() {
         "\0\u{ffff}: :\n".repeat(1000),
         String::new(),
     ];
+    let mut tests = vec![];
     for text in forged {
-        let bob = shop.open(None, false).await;
-        let mallory = hostile(shop.official.store_hash(), move |_, mut send, _| {
-            let text = text.clone();
-            async move {
-                let _ = send.write_all(&[1]).await;
-                let _ = send.write_all(text.as_bytes()).await;
-                let _ = send.finish();
-                let _ = send.stopped().await;
-            }
-        })
-        .await;
-        introduce(&bob, &mallory);
-        until("connected", || bob.swarm.best(shop.official.store_hash(), 0, &[]).is_some()).await;
-        assert!(bob.offer(shop.official.store_hash()).await.is_none());
+        // unsafe mode makes no difference: the swarm did not sign any of these either
+        for bob in [shop.open(Some(PHRASE), Nothing).await, shop.open_unsafe(Nothing).await] {
+            let (text, hash) = (text.clone(), hash.to_owned());
+            tests.push(tokio::spawn(async move {
+                let keys = Keys::new(Some(PHRASE), true).unwrap();
+                let mallory = hostile(keys, &hash, text.into_bytes(), false).await;
+                introduce(&bob, &mallory);
+                until("connected", || bob.swarm.best(&hash, 0, &[]).is_some()).await;
+                assert!(bob.offer(&hash).await.is_none());
+            }));
+        }
+    }
+    for test in tests {
+        test.await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn absurd_lists_end_the_connection() {
     let shop = Shop::new();
-    let bob = shop.open(None, false).await;
+    let bob = shop.open(None, Nothing).await;
     let mallory = endpoint().await;
     introduce(&bob, &mallory);
     let conn = mallory.accept().await.unwrap().await.unwrap();
-    prove(&conn, &blake3::derive_key("irohix v1 proof", &seed()), [1; 8]).await.unwrap();
+    prove(&conn, &no_phrase().proof, Hello { run: [1; 8], everything: false }).await.unwrap();
     let mut list = conn.open_uni().await.unwrap();
     list.write_all(&[0xff; 8]).await.unwrap();
     timeout(Duration::from_secs(5), conn.closed()).await.expect("still connected");
