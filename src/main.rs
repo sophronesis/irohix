@@ -1,5 +1,6 @@
 //! irohix: nixos machines hand each other store paths over iroh. Peers only move bytes, the main
-//! cache's signature decides what is genuine.
+//! cache's signature decides what is genuine. In unsafe mode the machines of a private swarm also
+//! vouch for each other.
 //!
 //! nix -> [`http`] -> [`node`] -> [`swarm`] -> [`link`] ==iroh== [`link`] -> [`store`] + [`nar`]
 //!                           `-> [`cache`] ==https== cache.nixos.org
@@ -39,13 +40,13 @@ use tracing::{info, warn};
 
 use crate::{
     cache::MainCache,
-    narinfo::TrustedKey,
+    narinfo::{Trust, TrustedKey},
     node::Node,
-    store::{Holdings, Inventory, Store},
+    store::{Inventory, Stock, Store},
     swarm::{Keys, Options, Swarm},
 };
 
-/// Share nix store paths with your other machines. Only what cache.nixos.org signed.
+/// Share nix store paths with your other machines. Only what cache.nixos.org signed, unless they are in unsafe mode
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -62,6 +63,12 @@ enum Command {
     Daemon(Box<Daemon>),
     /// Show the connected machines
     Status,
+    /// Print the key that signs what machines share in unsafe mode, for nix's `trusted-public-keys`
+    PublicKey {
+        /// File with the phrase of your private swarm
+        #[arg(long)]
+        swarm_file: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -69,6 +76,9 @@ struct Daemon {
     /// File with the phrase of your private swarm. Without one, irohix stays on the LAN and shares with every irohix there
     #[arg(long)]
     swarm_file: Option<PathBuf>,
+    /// Share everything with the machines that do the same, not only what the main cache signed. Whoever knows the phrase can then run code as root on them
+    #[arg(long = "unsafe")]
+    everything: bool,
     /// Where to keep this machine's identity
     #[arg(long, default_value = "/var/lib/irohix")]
     state_dir: PathBuf,
@@ -103,6 +113,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Status => status(cli.port),
+        Command::PublicKey { swarm_file } => {
+            let signer = Keys::new(Some(&read_phrase(&swarm_file)?), true)?.signer.context("no key")?;
+            println!("{}", signer.public());
+            Ok(())
+        }
         Command::Daemon(options) => {
             let level =
                 tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "error,irohix=info".into());
@@ -113,17 +128,19 @@ fn main() -> Result<()> {
     }
 }
 
+fn read_phrase(file: &Path) -> Result<String> {
+    let text = fs::read_to_string(file).with_context(|| format!("can't read {}", file.display()))?;
+    Ok(text.trim().to_owned())
+}
+
 async fn daemon(port: u16, options: Daemon) -> Result<()> {
-    let phrase = options
-        .swarm_file
-        .map(|file| fs::read_to_string(&file).with_context(|| format!("can't read {}", file.display())))
-        .transpose()?;
-    let keys = Keys::new(phrase.as_deref().map(str::trim))?;
-    let cache_key = TrustedKey::parse(&options.cache_key)?;
-    let store = Arc::new(Store::open(&options.nix_db, "/nix/store", cache_key.clone())?);
+    let phrase = options.swarm_file.as_deref().map(read_phrase).transpose()?;
+    let keys = Keys::new(phrase.as_deref(), options.everything)?;
+    let trust = Arc::new(Trust { cache: TrustedKey::parse(&options.cache_key)?, swarm: keys.signer.clone() });
+    let store = Arc::new(Store::open(&options.nix_db, "/nix/store", trust.clone())?);
     let listener = http::listen(port).await?;
 
-    let (publish, ours) = watch::channel(Arc::new(Holdings::new()));
+    let (publish, ours) = watch::channel(Stock::default());
     let inventory = store.inventory()?;
     let watched = store.clone();
     std::thread::spawn(move || keep_inventory(inventory, watched, publish));
@@ -137,9 +154,14 @@ async fn daemon(port: u16, options: Daemon) -> Result<()> {
         tls: trusted_certificates(&options.ca_file),
     };
     let swarm = Swarm::start(keys, identity(&options.state_dir)?, options_swarm, store, ours.clone()).await?;
-    info!("this is {}, {} swarm", swarm.endpoint.id().fmt_short(), if swarm.is_private() { "private" } else { "open" });
-    let cache = MainCache::new(swarm::http_client(&swarm.endpoint)?, &options.cache_url, cache_key);
-    let node = Arc::new(Node::new(swarm.clone(), cache));
+    info!(
+        "this is {}, {} swarm{}",
+        swarm.endpoint.id().fmt_short(),
+        if swarm.is_private() { "private" } else { "open" },
+        if swarm.shares_everything() { ", unsafe mode" } else { "" }
+    );
+    let cache = MainCache::new(swarm::http_client(&swarm.endpoint)?, &options.cache_url, trust.cache.clone());
+    let node = Arc::new(Node::new(swarm.clone(), cache, trust));
     tell_systemd("READY=1");
 
     let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
@@ -154,16 +176,16 @@ async fn daemon(port: u16, options: Daemon) -> Result<()> {
 }
 
 /// Publishes the list of paths we offer, and every change to it.
-fn keep_inventory(mut inventory: Inventory, store: Arc<Store>, publish: watch::Sender<Arc<Holdings>>) {
+fn keep_inventory(mut inventory: Inventory, store: Arc<Store>, publish: watch::Sender<Stock>) {
     let mut first = true;
     loop {
         match inventory.refresh(&store) {
             Ok(None) => {}
-            Ok(Some(holdings)) => {
+            Ok(Some(stock)) => {
                 if std::mem::take(&mut first) {
-                    info!("sharing {} paths", holdings.len());
+                    info!("sharing {stock}");
                 }
-                publish.send_replace(Arc::new(holdings));
+                publish.send_replace(stock);
             }
             Err(e) => warn!("can't read nix's database: {e:#}"),
         }

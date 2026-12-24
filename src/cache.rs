@@ -31,7 +31,7 @@ const STAYS_OPEN: Duration = Duration::from_secs(45);
 pub struct MainCache {
     http: reqwest::Client,
     url: String,
-    pub key: TrustedKey,
+    key: TrustedKey,
     /// Until when we leave it alone, and how long that is. Zero: it answered the last time.
     pause: Mutex<(Instant, Duration)>,
     /// When we last used the connection.

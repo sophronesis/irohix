@@ -1,22 +1,29 @@
 //! The record ("narinfo") that cache.nixos.org keeps for every store path: its hash, size,
 //! references and a signature over all of that.
 //!
-//! Everything rests on one check, [`NarInfo::check`]. A record only becomes [`Signed`] if the main
-//! cache's key signed it, and the rest of the program only works with [`Signed`] ones. So it does
-//! not matter who handed the record over: the main cache, our own database or a peer.
+//! Everything rests on one check, [`NarInfo::check`]. A record only becomes [`Signed`] if a key we
+//! trust signed it, and the rest of the program only works with [`Signed`] ones. So it does not
+//! matter who handed the record over: the main cache, our own database or a peer.
+//!
+//! Which keys those are is up to [`Trust`]: the main cache's, and in unsafe mode the swarm's own.
 
-use std::{fmt::Write, ops::Deref};
+use std::{
+    fmt::{self, Display, Write},
+    ops::Deref,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use data_encoding::{BASE64, HEXLOWER};
 
 use crate::nix32;
 
-/// The key we trust, written like in nix.conf: `cache.nixos.org-1:6NCH...`
+/// A key we trust, written like in nix.conf: `cache.nixos.org-1:6NCH...`
 #[derive(Clone, Debug)]
 pub struct TrustedKey {
     name: String,
     key: iroh::PublicKey,
+    /// The main cache's, not the swarm's.
+    official: bool,
 }
 
 impl TrustedKey {
@@ -24,7 +31,56 @@ impl TrustedKey {
         let (name, key) = text.trim().split_once(':').context("a public key looks like `name:base64`")?;
         let key = BASE64.decode(key.as_bytes()).context("a public key looks like `name:base64`")?;
         let key = key.as_slice().try_into().context("a public key has 32 bytes")?;
-        Ok(Self { name: name.into(), key: iroh::PublicKey::from_bytes(key).map_err(|e| anyhow!("{e}"))? })
+        let key = iroh::PublicKey::from_bytes(key).map_err(|e| anyhow!("{e}"))?;
+        Ok(Self { name: name.into(), key, official: true })
+    }
+}
+
+impl Display for TrustedKey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.name, BASE64.encode(self.key.as_bytes()))
+    }
+}
+
+/// Signs records like a binary cache does.
+#[derive(Clone)]
+pub struct Signer {
+    name: String,
+    key: iroh::SecretKey,
+}
+
+impl Signer {
+    pub fn new(name: &str, key: iroh::SecretKey) -> Self {
+        Self { name: name.into(), key }
+    }
+
+    pub fn public(&self) -> TrustedKey {
+        TrustedKey { name: self.name.clone(), key: self.key.public(), official: false }
+    }
+
+    pub fn sign(&self, mut info: NarInfo) -> NarInfo {
+        let signature = self.key.sign(info.fingerprint().as_bytes());
+        info.sigs.push(format!("{}:{}", self.name, BASE64.encode(&signature.to_bytes())));
+        info
+    }
+}
+
+/// Whose signatures count.
+pub struct Trust {
+    pub cache: TrustedKey,
+    /// Only in unsafe mode. Every member of the swarm has this key, it is made from the phrase.
+    pub swarm: Option<Signer>,
+}
+
+impl Trust {
+    /// `everything`: this is between two machines that are both in unsafe mode, so what the main
+    /// cache does not know may carry the swarm's signature instead.
+    pub fn check(&self, info: NarInfo, store_hash: &str, everything: bool) -> Result<Signed> {
+        let official = info.clone().check(store_hash, &self.cache);
+        match &self.swarm {
+            Some(swarm) if everything && official.is_err() => info.check(store_hash, &swarm.public()),
+            _ => official,
+        }
     }
 }
 
@@ -86,12 +142,13 @@ impl NarInfo {
         format!("1;{};sha256:{hash};{};{}", self.path, self.nar_size, refs.join(","))
     }
 
-    /// The one check: is this the record of `store_hash`, signed by the main cache?
+    /// The one check: is this the record of `store_hash`, signed with this key?
     pub fn check(mut self, store_hash: &str, key: &TrustedKey) -> Result<Signed> {
         let name = self.path.rsplit_once('/').map_or("", |(_, name)| name);
         ensure!(is_store_name(name) && name.starts_with(store_hash), "this record is for {}", self.path);
         // names are joined with "," in the fingerprint, so a name must not contain one itself
         ensure!(self.refs.iter().all(|r| is_store_name(r)), "strange reference");
+        ensure!(self.nar_size > 0, "unknown size");
 
         let text = self.fingerprint();
         // the others may be anything, so they are not passed on
@@ -104,18 +161,22 @@ impl NarInfo {
         });
         self.sigs.truncate(1);
         ensure!(!self.sigs.is_empty(), "no valid signature from {}", key.name);
-        Ok(Signed(self))
+        Ok(Signed { info: self, official: key.official })
     }
 }
 
-/// A record the main cache really signed. [`NarInfo::check`] is the only way to get one.
+/// A record with a signature that is really good. [`NarInfo::check`] is the only way to get one.
 #[derive(Clone, Debug)]
-pub struct Signed(NarInfo);
+pub struct Signed {
+    info: NarInfo,
+    /// Signed by the main cache, so that has the path too.
+    pub official: bool,
+}
 
 impl Deref for Signed {
     type Target = NarInfo;
     fn deref(&self) -> &NarInfo {
-        &self.0
+        &self.info
     }
 }
 
@@ -129,10 +190,13 @@ impl Signed {
     }
 
     /// As text, pointing at our own download address. Nix gets this, and so do peers.
+    ///
+    /// The address says which content it is: nix may remember it for weeks, and by then a path
+    /// that is not official may have been built again, with another result.
     pub fn render(&self) -> String {
         let hash = nix32::encode(&self.nar_hash);
         let mut text = format!(
-            "StorePath: {path}\nURL: nar/{store_hash}.nar\nCompression: none\nFileHash: sha256:{hash}\nFileSize: {size}\nNarHash: sha256:{hash}\nNarSize: {size}\nReferences: {refs}\n",
+            "StorePath: {path}\nURL: nar/{store_hash}-{hash}.nar\nCompression: none\nFileHash: sha256:{hash}\nFileSize: {size}\nNarHash: sha256:{hash}\nNarSize: {size}\nReferences: {refs}\n",
             path = self.path,
             store_hash = self.store_hash(),
             size = self.nar_size,
@@ -169,13 +233,6 @@ fn is_store_name(text: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-
-    /// What the main cache does.
-    pub fn sign(mut info: NarInfo, name: &str, key: &iroh::SecretKey) -> NarInfo {
-        let signature = key.sign(info.fingerprint().as_bytes());
-        info.sigs.push(format!("{name}:{}", BASE64.encode(&signature.to_bytes())));
-        info
-    }
 
     const KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 

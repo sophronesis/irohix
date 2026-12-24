@@ -81,6 +81,14 @@ let
     };
   };
 
+  # one of several that share a phrase, from a file
+  friend = {
+    imports = [ member ];
+    virtualisation.additionalPaths = [ pkgs.coreutils ]; # for own builds
+    environment.etc.phrase.text = "purple tractors sing at midnight"; # a real one is a secret
+    services.irohix.swarmFile = "/etc/phrase";
+  };
+
   # python helpers for all tests
   prelude = ''
     import re
@@ -117,6 +125,9 @@ let
 
     def narinfo(path):
         return "http://127.0.0.1:4764/" + path.removeprefix("/nix/store/")[:32] + ".narinfo"
+
+    def offers(machine, path):
+        machine.wait_until_succeeds(f"curl -sf {narinfo(path)}", timeout=60)
   '';
 
   # a slower network. deleting the old rule also drops the packets still waiting in it
@@ -263,6 +274,166 @@ in
 
         with subtest("the phrase is not in the process list"):
             alice.fail("cat /proc/*/cmdline | grep -a [t]ractors")
+      '';
+
+  # own builds, among machines that vouch for each other
+  unsafe =
+    let
+      # whoever builds these gets something else every time, so it shows where a copy is from
+      own = pkgs.writeText "own.nix" ''
+        let
+          build = name: script: derivation {
+            inherit name;
+            system = "${pkgs.stdenv.hostPlatform.system}";
+            builder = "/bin/sh";
+            args = [ "-c" "read -r id < /proc/sys/kernel/random/uuid; ''${script}" ];
+          };
+        in
+        rec {
+          library = build "own-library" "echo $id > $out";
+          tool = build "own-tool" "echo $id ''${library} > $out";
+          big = build "own-big" "''${builtins.storePath ${pkgs.coreutils}}/bin/head -c 150000000 /dev/urandom > $out";
+          late = build "own-late" "echo $id > $out";
+        }
+      '';
+    in
+    test "unsafe"
+      {
+        inherit cache;
+        alice = {
+          imports = [ friend ];
+          services.irohix.unsafe = true;
+        };
+        # turns it on later
+        bob = {
+          imports = [ friend ];
+          system.switch.enable = true;
+          specialisation.unsafe.configuration.services.irohix.unsafe = true;
+        };
+        carol = friend;
+      }
+      ''
+        def build(machine, name, options=""):
+            return machine.succeed(f"nix-build --no-out-link ${own} -A {name} {options}").strip()
+
+        start_all()
+        cache.wait_for_unit("nginx.service")
+        ready(alice, bob, carol)
+        install(alice, "${app}")
+        tool = build(alice, "tool")
+        made = alice.succeed(f"cat {tool}")
+        library = made.split()[1]
+
+        with subtest("bob turns it on and gets what alice built"):
+            bob.succeed("systemctl start nix-daemon")
+            bob.succeed("/run/current-system/specialisation/unsafe/bin/switch-to-configuration test >&2")
+            offers(bob, tool)
+            print(bob.succeed("irohix status"))
+            assert build(bob, "tool") == tool
+            assert bob.succeed(f"cat {tool}") == made
+            bob.succeed(f"cmp {library} <(echo {alice.succeed(f'cat {library}')})")
+
+        with subtest("nix still wants a signature, and this one is good"):
+            print(bob.succeed("cat /etc/nix/nix.conf /run/irohix-trust/nix.conf"))
+            assert bob.succeed("nix config show require-sigs").strip() == "true"
+            bob.succeed(f"nix store verify --recursive {tool}")
+            bob.succeed(f"nix path-info --sigs {tool} | grep irohix-swarm-1:")
+            bob.fail(f"nix store verify --option trusted-public-keys '${mainCachePublic}' {tool}")
+
+        with subtest("with the key of another phrase nix builds it itself"):
+            bob.succeed("rm /etc/phrase; echo green tractors sing at midnight > /etc/phrase")
+            bob.succeed("systemctl restart irohix-trust")
+            bob.succeed(f"nix-store --delete {tool} {library}")
+            assert build(bob, "tool", "--store daemon") == tool
+            assert bob.succeed(f"cat {tool}") != made
+
+        with subtest("the phrase shows up late: the running nix daemon gets the key anyway"):
+            bob.succeed("rm /etc/phrase; systemctl restart irohix-trust || true")
+            bob.succeed("echo purple tractors sing at midnight > /etc/phrase")
+            bob.wait_until_succeeds("systemctl is-active irohix-trust", timeout=30)
+            pause(2)
+            bob.succeed(f"nix-store --delete {tool} {library}")
+            assert build(bob, "tool", "--store daemon") == tool
+            assert bob.succeed(f"cat {tool}") == made
+
+        with subtest("official packages come with the main cache's signature as always"):
+            cache.succeed("mv /srv/nar /srv/away")
+            install(bob, "${app}")
+            bob.succeed("nix path-info --sigs ${app} | grep main-cache-1:")
+            assert f"got {'${app}'.split('/')[-1]} " in journal(bob)
+
+        with subtest("carol is not in unsafe mode: she sees nothing of that, and nobody sees hers"):
+            sees(carol, alice, paths=2)
+            carol.fail(f"curl -sf {narinfo(tool)}")
+            carol.fail("grep irohix-trust /etc/nix/nix.conf")
+            assert build(carol, "tool") == tool
+            assert carol.succeed(f"cat {tool}") != made
+            late = build(carol, "late")
+            pause(6)
+            alice.fail(f"curl -sf {narinfo(late)}")
+            print(alice.succeed("irohix status"))
+            assert "not in unsafe mode" in alice.succeed("irohix status")
+
+        with subtest("bob asked too early: nix remembers the no, but can be told to ask again"):
+            bob.fail(f"nix path-info --store http://127.0.0.1:4764 {late}")
+            assert build(alice, "late") == late
+            offers(bob, late)
+            plan = "nix-build --dry-run ${own} -A late 2>&1"
+            assert "will be built" in bob.succeed(plan)
+            assert "will be fetched" in bob.succeed(plan + " --option narinfo-cache-negative-ttl 0")
+
+        with subtest("alice disappears in the middle: bob builds it himself"):
+            big = build(alice, "big")
+            offers(bob, big)
+            alice.succeed("${delayed 1 "200mbit"}")
+            bob.succeed("(nix-build --no-out-link ${own} -A big && echo built || echo failed) > output 2>&1 & sleep 3")
+            alice.crash()
+            bob.wait_until_succeeds("grep -xE 'built|failed' output", timeout=60)
+            print(bob.succeed("cat output"), journal(bob))
+            assert "nobody left who can deliver it" in journal(bob)
+            bob.succeed(f"grep -x built output; nix-store --check-validity {big}")
+      '';
+
+  # a slow line with a long queue, like the one of a phone: new packages wait there for many seconds
+  slow =
+    let
+      trusting = {
+        imports = [ friend ];
+        services.irohix.unsafe = true;
+      };
+      # different ones on every machine. nix starts with the big ones, and they keep the line busy
+      own = pkgs.writeText "own.nix" ''
+        let
+          build = name: size: derivation {
+            inherit name;
+            system = "${pkgs.stdenv.hostPlatform.system}";
+            builder = "/bin/sh";
+            args = [ "-c" "''${builtins.storePath ${pkgs.coreutils}}/bin/head -c ''${toString size} /dev/urandom > $out" ];
+          };
+        in
+        builtins.genList (i: build "big-''${toString i}" 1000000) 4
+        ++ builtins.genList (i: build "small-''${toString (10 + i)}" 120000) 20
+      '';
+    in
+    test "slow"
+      {
+        inherit cache;
+        alice = trusting;
+        bob = trusting;
+      }
+      ''
+        start_all()
+        cache.wait_for_unit("nginx.service")
+        ready(alice, bob)
+        own = alice.succeed("nix-build --no-out-link ${own}").split()
+        for path in own:
+            offers(bob, path)
+        alice.succeed("${delayed 30 "2mbit"}")
+        started = time.time()
+        assert bob.succeed("nix-build --no-out-link ${own}").split() == own
+        print(time.time() - started, bob.succeed("irohix status"), journal(bob))
+        rebuilt = [path for path in own if bob.succeed(f"sha256sum {path}") != alice.succeed(f"sha256sum {path}")]
+        assert not rebuilt, f"bob had to build {rebuilt} himself"
       '';
 
   # the fastest source is used, and one that dies is replaced

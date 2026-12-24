@@ -29,3 +29,10 @@ zstd = "0.14.6"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# stretching the phrase is slow on purpose. without this it takes seconds in tests
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

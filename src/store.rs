@@ -2,39 +2,60 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::{self, Display},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::{
-    narinfo::{NarInfo, Signed, TrustedKey, parse_sha256},
+    narinfo::{NarInfo, Signed, Trust, parse_sha256},
     nix32::short,
 };
 
 /// Short hashes of the paths a machine offers.
 pub type Holdings = HashSet<u64>;
 
+/// What we offer, and to whom.
+#[derive(Clone, Default)]
+pub struct Stock {
+    /// Signed by the main cache. For everybody in the swarm.
+    pub official: Arc<Holdings>,
+    /// The rest as well, if we are in unsafe mode. Only for those who are too.
+    pub everything: Arc<Holdings>,
+}
+
+impl Display for Stock {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} paths", self.official.len())?;
+        match self.everything.len() - self.official.len() {
+            0 => Ok(()),
+            more => write!(f, ", {more} more in unsafe mode"),
+        }
+    }
+}
+
 pub struct Store {
     db: Mutex<Connection>,
     path: PathBuf,
     dir: String,
-    key: TrustedKey,
+    trust: Arc<Trust>,
 }
 
 const COLUMNS: &str = "select id, path, hash, narSize, deriver, sigs from ValidPaths";
 
 impl Store {
     /// `db` is nix's database, `dir` is `/nix/store`.
-    pub fn open(db: &Path, dir: &str, key: TrustedKey) -> Result<Self> {
-        Ok(Self { db: Mutex::new(connect(db)?), path: db.into(), dir: dir.into(), key })
+    pub fn open(db: &Path, dir: &str, trust: Arc<Trust>) -> Result<Self> {
+        Ok(Self { db: Mutex::new(connect(db)?), path: db.into(), dir: dir.into(), trust })
     }
 
-    /// The record of one path, if we have the path and the main cache signed it.
-    /// A path we built ourselves looks exactly like one we don't have.
-    pub fn lookup(&self, store_hash: &str) -> Result<Option<Signed>> {
+    /// The record of one path, if we have the path and the main cache signed it. A path we built
+    /// ourselves looks exactly like one we don't have, unless it is a question among machines that
+    /// share `everything`.
+    pub fn lookup(&self, store_hash: &str, everything: bool) -> Result<Option<Signed>> {
         let db = self.db.lock().unwrap();
         let first = format!("{}/{store_hash}-", self.dir);
         let after = format!("{}/{store_hash}.", self.dir); // "." comes right after "-"
@@ -42,17 +63,19 @@ impl Store {
             .prepare_cached(&format!("{COLUMNS} where path >= ? and path < ?"))?
             .query_row([first, after], read_row)
             .optional()?;
-        Ok(row.and_then(|row| self.signed(&db, row)))
+        Ok(row.and_then(|row| self.signed(&db, row, everything)))
     }
 
-    fn signed(&self, db: &Connection, row: PathRow) -> Option<Signed> {
+    fn signed(&self, db: &Connection, row: PathRow, everything: bool) -> Option<Signed> {
         let name = |path: &str| path.rsplit_once('/').map(|(_, name)| name.to_owned());
         let refs = db
             .prepare_cached("select path from Refs join ValidPaths on id = reference where referrer = ? order by path")
             .and_then(|mut query| query.query_map([row.id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>())
             .ok()?;
         let store_hash = name(&row.path)?.get(..32)?.to_owned();
-        let info = NarInfo {
+        // not the build recipes: they are most of the store, and every machine makes its own
+        let everything = everything && !row.path.ends_with(".drv");
+        let mut info = NarInfo {
             nar_hash: parse_sha256(&row.hash)?,
             nar_size: row.size,
             refs: refs.iter().filter_map(|path| name(path)).collect(),
@@ -61,7 +84,12 @@ impl Store {
             path: row.path,
             file: None,
         };
-        info.check(&store_hash, &self.key).ok()
+        if let Some(swarm) = &self.trust.swarm
+            && everything
+        {
+            info = swarm.sign(info);
+        }
+        self.trust.check(info, &store_hash, everything).ok()
     }
 
     pub fn inventory(&self) -> Result<Inventory> {
@@ -73,21 +101,22 @@ impl Store {
 pub struct Inventory {
     db: Connection,
     version: Option<i64>,
-    /// Every path that carries signatures, and its short hash if the main cache's is one of them.
-    checked: HashMap<i64, Option<u64>>,
+    /// Every path worth a look. If we may offer it: its short hash, and whether it is official.
+    checked: HashMap<i64, Option<(u64, bool)>>,
 }
 
 impl Inventory {
     /// The current list, or `None` if nix's database did not change since the last call.
-    pub fn refresh(&mut self, store: &Store) -> Result<Option<Holdings>> {
+    pub fn refresh(&mut self, store: &Store) -> Result<Option<Stock>> {
         let version = self.db.pragma_query_value(None, "data_version", |row| row.get(0))?;
         if self.version == Some(version) {
             return Ok(None);
         }
+        let everything = store.trust.swarm.is_some();
         let ids = self
             .db
-            .prepare_cached("select id from ValidPaths where sigs != ''")?
-            .query_map([], |row| row.get(0))?
+            .prepare_cached("select id from ValidPaths where sigs != '' or (? and path not like '%.drv')")?
+            .query_map([everything], |row| row.get(0))?
             .collect::<Result<HashSet<i64>, _>>()?;
         self.checked.retain(|id, _| ids.contains(id));
         for id in ids {
@@ -96,11 +125,15 @@ impl Inventory {
             }
             let row =
                 self.db.prepare_cached(&format!("{COLUMNS} where id = ?"))?.query_row([id], read_row).optional()?;
-            let signed = row.and_then(|row| store.signed(&self.db, row));
-            self.checked.insert(id, signed.map(|info| short(info.store_hash())));
+            let signed = row.and_then(|row| store.signed(&self.db, row, everything));
+            self.checked.insert(id, signed.map(|info| (short(info.store_hash()), info.official)));
         }
         self.version = Some(version);
-        Ok(Some(self.checked.values().flatten().copied().collect()))
+        let offered = self.checked.values().flatten();
+        Ok(Some(Stock {
+            official: Arc::new(offered.clone().filter(|(_, official)| *official).map(|(hash, _)| *hash).collect()),
+            everything: Arc::new(offered.map(|(hash, _)| *hash).collect()),
+        }))
     }
 }
 
